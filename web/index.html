@@ -1,0 +1,1191 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Estátua Dither</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; touch-action: none; }
+  #hint {
+    position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+    font: 12px/1.4 ui-monospace, Consolas, monospace; color: #8d8a84; background: rgba(0, 0, 0, .8);
+    border: 1px solid #262522; padding: 6px 14px; max-width: 92vw; box-sizing: border-box; text-align: center; pointer-events: none;
+    transition: opacity 1.2s;
+  }
+  #lyric {
+    position: fixed; left: 50%; bottom: 13%; transform: translateX(-50%); width: min(88vw, 1100px);
+    text-align: center; pointer-events: none; opacity: 0; color: #eeebe0;
+    font: 600 clamp(15px, 2.1vw, 30px)/1.35 "JetBrains Mono", Consolas, "DejaVu Sans Mono", monospace;
+    letter-spacing: .04em; text-shadow: 0 0 2px #000, 0 0 10px #000;
+  }
+  /* controle de volume: mesmo visual pontilhado, discreto até o mouse chegar */
+  #vol {
+    position: fixed; right: 14px; bottom: 14px; z-index: 5; display: flex; align-items: center; gap: 4px;
+    padding: 6px 8px; background: rgba(0, 0, 0, .72); border: 1px solid #2a2925;
+    color: var(--ink, #eeebe0); font: 12px ui-monospace, Consolas, monospace;
+    opacity: .35; transition: opacity .25s ease;
+  }
+  #vol:hover, #vol:focus-within, #vol.awake { opacity: 1; }
+  @media (max-width: 1000px) { #lyric { bottom: calc(13% + 60px); } }
+  #vol button {
+    all: unset; box-sizing: border-box; cursor: pointer; display: grid; place-items: center;
+    min-width: 32px; height: 32px; color: inherit; border: 1px solid transparent;
+  }
+  #vol button:hover { border-color: #3a3934; }
+  #vol button:focus-visible, #vol .bar:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
+  #vol svg { width: 18px; height: 18px; display: block; }
+  #vol .bar { display: flex; gap: 3px; height: 32px; align-items: center; padding: 0 4px; cursor: pointer; }
+  #vol .seg {
+    width: 7px; height: 16px; box-sizing: border-box; border: 1px solid currentColor; opacity: .55;
+    background-image: radial-gradient(currentColor 0.8px, transparent 0.9px); background-size: 3px 3px;
+  }
+  #vol .seg.on { opacity: 1; background: currentColor; }
+  #vol .pct { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+  #vol.muted .bar, #vol.muted .pct { opacity: .35; }
+  #fps { position: fixed; right: 10px; top: 8px; font: 11px ui-monospace, monospace; color: #6d6a64; display: none; }
+  #err { position: fixed; inset: 0; display: none; place-items: center; color: #ccc; font: 14px system-ui, sans-serif; padding: 24px; text-align: center; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">clique liga o som e troca peixes ↔ estátua · o mouse atrai os peixes (rápido, eles fogem) · ↑ / ↓ volume · S mudo · + / − tamanho · M estilo · C câmera · T tom · L luz · F tela cheia · Espaço pausa · D fps</div>
+<div id="lyric" aria-live="polite"></div>
+<div id="vol" aria-label="Volume da música">
+  <button id="volMute" type="button" aria-label="Silenciar música" title="Silenciar (S)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+      <path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor" stroke="none"/>
+      <path class="w1" d="M16 9.5a3.5 3.5 0 0 1 0 5"/><path class="w2" d="M18.5 7a7 7 0 0 1 0 10"/>
+      <path class="x" d="M16 9l5 6M21 9l-5 6" style="display:none"/>
+    </svg>
+  </button>
+  <button id="volDown" type="button" aria-label="Diminuir volume" title="Diminuir volume (↓)">−</button>
+  <div class="bar" id="volBar" role="slider" tabindex="0" aria-label="Volume" aria-valuemin="0" aria-valuemax="100"></div>
+  <button id="volUp" type="button" aria-label="Aumentar volume" title="Aumentar volume (↑)">+</button>
+  <span class="pct" id="volPct" aria-hidden="true"></span>
+</div>
+<div id="fps"></div>
+<div id="err">Seu navegador não tem WebGL2 ativo. Tente o Chrome, Edge ou Firefox atualizado.</div>
+<script src="motion3d.js"></script>
+<script src="letra.js"></script>
+<script src="musica.js"></script>
+<script>
+'use strict';
+// =====================================================================
+//  Escultura 3D (SDF + raymarching) com dithering ordenado, estilo
+//  "estátua em pontos": luz lateral dura, quase tudo em sombra.
+// =====================================================================
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { document.getElementById('err').style.display = 'grid'; throw new Error('WebGL2 indisponível'); }
+
+const VS = `#version 300 es
+in vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+// ---------------------------------------------------------------------
+//  Cena
+// ---------------------------------------------------------------------
+const SCENE_FS = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform vec2 uCells;
+uniform vec3 uJ[33];
+uniform vec3 uHeadC; uniform mat3 uHeadM;
+uniform vec3 uTorC;  uniform mat3 uTorM;
+uniform mat3 uHandM[2]; uniform vec3 uHandTip[2];
+uniform vec3 uCamPos; uniform mat3 uCamM; uniform float uTanF;
+uniform vec3 uBoxMin; uniform vec3 uBoxMax;
+uniform float uFloorY; uniform float uExposure; uniform vec3 uLight; uniform float uFloorGlow;
+
+// chão pontilhado: mais denso perto da câmera, some na distância
+float floorBase(vec3 p, float rdy){
+  float r = length(p.xz - uTorC.xz);
+  return uFloorGlow * 0.62 * pow(clamp(-rdy * 3.6, 0.0, 1.0), 1.7) + 0.2 * uExposure * exp(-r * r * 14.0);
+}
+
+#define SKIN 1.0
+#define SHIRT 2.0
+#define SHORTS 3.0
+#define HAIR 4.0
+#define GLASS 5.0
+#define STRAP 6.0
+#define METAL 7.0
+#define SOLE 8.0
+#define FLOOR 9.0
+#define CLOTH 10.0
+
+float smin(float a, float b, float k){ float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+float smax(float a, float b, float k){ return -smin(-a, -b, k); }
+vec2 opU(vec2 a, vec2 b){ return a.x < b.x ? a : b; }
+float sdEll(vec3 p, vec3 r){ float k0 = length(p / r); float k1 = length(p / (r * r)); return k0 * (k0 - 1.0) / max(k1, 1e-6); }
+float sdCap(vec3 p, vec3 a, vec3 b, float r){ vec3 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0); return length(pa - ba * h) - r; }
+float sdRC(vec3 p, vec3 a, vec3 b, float r1, float r2){
+  vec3 ba = b - a; float l2 = dot(ba, ba); float rr = r1 - r2; float a2 = l2 - rr * rr; float il2 = 1.0 / l2;
+  vec3 pa = p - a; float y = dot(pa, ba); float z = y - l2;
+  vec3 xv = pa * l2 - ba * y; float x2 = dot(xv, xv); float y2 = y * y * l2; float z2 = z * z * l2;
+  float k = sign(rr) * rr * rr * x2;
+  if (sign(z) * a2 * z2 > k) return sqrt(x2 + z2) * il2 - r2;
+  if (sign(y) * a2 * y2 < k) return sqrt(x2 + y2) * il2 - r1;
+  return (sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
+}
+vec3 hash33(vec3 p){ p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.xxy + p.yxx) * p.zyx); }
+float cell3(vec3 q){
+  vec3 i = floor(q), f = fract(q); float m = 8.0;
+  for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec3 g = vec3(x, y, z); vec3 r = g + hash33(i + g) - f; m = min(m, dot(r, r));
+  }
+  return sqrt(m);
+}
+
+// ---------------- cabeça (coordenadas locais: x direita, y cima, z frente) ----------------
+vec2 mapHead(vec3 h){
+  vec3 ha = vec3(abs(h.x), h.y, h.z);
+  float cran = sdEll(h - vec3(0.0, 0.025, -0.012), vec3(0.073, 0.09, 0.097));
+  float jaw  = sdEll(h - vec3(0.0, -0.048, 0.022), vec3(0.058, 0.058, 0.07));
+  float d = smin(cran, jaw, 0.03);
+  d = smin(d, sdEll(ha - vec3(0.044, -0.012, 0.062), vec3(0.024, 0.019, 0.02)), 0.022);   // maçãs do rosto
+  d = smin(d, sdEll(h - vec3(0.0, -0.09, 0.062), vec3(0.024, 0.02, 0.02)), 0.02);         // queixo forte
+  d = smin(d, sdEll(ha - vec3(0.04, -0.075, 0.03), vec3(0.021, 0.018, 0.03)), 0.02);      // ângulo do maxilar
+  d = smin(d, sdEll(h - vec3(0.0, 0.032, 0.08), vec3(0.056, 0.015, 0.022)), 0.02);        // arco da sobrancelha
+  d = smax(d, -sdEll(ha - vec3(0.031, 0.008, 0.092), vec3(0.018, 0.011, 0.012)), 0.012);  // órbitas
+  // perfil grego: nariz reto, contínuo com a testa
+  d = smin(d, sdRC(h, vec3(0.0, 0.034, 0.093), vec3(0.0, -0.024, 0.11), 0.0085, 0.012), 0.012);
+  d = smin(d, sdEll(ha - vec3(0.012, -0.028, 0.096), vec3(0.009, 0.007, 0.008)), 0.006);  // asas do nariz
+  float lips = min(sdEll(h - vec3(0.0, -0.049, 0.09), vec3(0.025, 0.0078, 0.012)),
+                   sdEll(h - vec3(0.0, -0.062, 0.088), vec3(0.023, 0.0098, 0.012)));
+  d = smin(d, lips, 0.006);
+  d = smax(d, -sdEll(h - vec3(0.0, -0.0555, 0.1), vec3(0.022, 0.0016, 0.01)), 0.002);    // linha da boca
+  d = smin(d, sdEll(ha - vec3(0.074, 0.0, -0.006), vec3(0.011, 0.03, 0.019)), 0.008);     // orelhas
+  vec2 res = vec2(d, SKIN);
+
+  // cabelo: cachos esculpidos em espiral, como nas cabeças gregas
+  float top  = sdEll(h - vec3(0.0, 0.078, -0.004), vec3(0.09, 0.08, 0.104));
+  top = max(top, -(h.y - 0.035 - 0.03 * smoothstep(0.03, 0.08, ha.x)) );
+  float side = max(cran - 0.005, -(h.y + 0.005 + 0.03 * smoothstep(0.0, -0.08, h.z)));
+  side = max(side, h.z - 0.055);
+  float hair = smin(top, side, 0.015);
+  if (hair < 0.03) {
+    vec3 hq = h * 105.0;
+    float c = sin(hq.x + 2.2 * sin(hq.y * 0.7)) * sin(hq.y + 2.2 * sin(hq.z * 0.7)) * sin(hq.z + 2.2 * sin(hq.x * 0.7));
+    hair -= 0.0095 * (0.5 + 0.5 * c);
+    float fr = sdEll(h - vec3(-0.005, 0.072, 0.08), vec3(0.062, 0.02, 0.022));
+    fr -= 0.006 * (0.5 + 0.5 * sin(h.x * 160.0 + sin(h.y * 200.0) * 2.0) * sin(h.y * 150.0 + h.z * 80.0));
+    hair = smin(hair, fr, 0.01);
+  }
+  // barba esculpida: bigode fino + cavanhaque ondulado
+  float must = sdEll(h - vec3(0.0, -0.041, 0.095), vec3(0.027, 0.005, 0.009));
+  float goat = sdEll(h - vec3(0.0, -0.09, 0.066), vec3(0.026, 0.029, 0.021));
+  float strap = max(abs(jaw + 0.0005) - 0.003, h.y + 0.055 - 0.012 * h.z);
+  float beard = min(min(must, goat), strap);
+  if (beard < 0.01) beard -= 0.0022 * (0.5 + 0.5 * sin(h.x * 300.0 + sin(h.y * 260.0)) * sin(h.y * 280.0));
+  res = opU(res, vec2(min(hair, beard), HAIR));
+
+  // óculos envolventes (a marca do personagem)
+  float shell = abs(sdEll(h - vec3(0.0, 0.012, 0.0), vec3(0.083, 0.098, 0.117))) - 0.003;
+  float topE = 0.03 + 0.014 * smoothstep(0.02, 0.075, ha.x);
+  float botE = -0.016 + 0.018 * smoothstep(0.03, 0.08, ha.x) + 0.02 * (1.0 - smoothstep(0.006, 0.016, ha.x));
+  float band = max(h.y - topE, botE - h.y);
+  float gl = max(max(shell, band), 0.015 - h.z);
+  gl = min(gl, sdCap(ha, vec3(0.079, 0.026, 0.03), vec3(0.082, 0.02, -0.06), 0.0035));
+  res = opU(res, vec2(gl, GLASS));
+  return res;
+}
+
+// mão de estátua em repouso, no referencial da mão: x = lado do indicador/polegar,
+// y = palma, z = em direção aos dedos (origem no punho)
+float fingerSD(vec3 q, float x, float zb, float l, float c, float r){
+  vec3 b = vec3(x, 0.0, zb);
+  vec3 m = b + vec3(0.0, sin(c), cos(c)) * l * 0.55;
+  vec3 e = m + vec3(0.0, sin(c * 2.2), cos(c * 2.2)) * l * 0.45;
+  return min(sdCap(q, b, m, r), sdCap(q, m, e, r * 0.86));
+}
+float handSD(vec3 q){
+  float b = length(q - vec3(0.0, 0.0, 0.08)) - 0.12;
+  if (b > 0.03) return b;
+  float d = sdCap(q, vec3(0.0, 0.0, -0.03), vec3(0.0, 0.0, 0.015), 0.024);                // punho
+  d = smin(d, sdEll(q - vec3(0.0, -0.002, 0.05), vec3(0.04, 0.0145, 0.05)), 0.018);       // palma
+  d = smin(d, sdEll(q - vec3(0.026, 0.008, 0.032), vec3(0.018, 0.014, 0.026)), 0.012);    // base do polegar
+  float f = fingerSD(q, 0.028, 0.092, 0.074, 0.28, 0.0088);                              // indicador
+  f = min(f, fingerSD(q, 0.0095, 0.097, 0.083, 0.36, 0.0092));                           // médio
+  f = min(f, fingerSD(q, -0.0095, 0.094, 0.077, 0.44, 0.0086));                          // anelar
+  f = min(f, fingerSD(q, -0.027, 0.086, 0.06, 0.55, 0.0076));                            // mínimo
+  d = smin(d, f, 0.009);
+  vec3 t0 = vec3(0.034, 0.01, 0.03), t1 = vec3(0.058, 0.022, 0.066), t2 = vec3(0.058, 0.036, 0.094);
+  d = smin(d, min(sdCap(q, t0, t1, 0.0115), sdCap(q, t1, t2, 0.0095)), 0.01);           // polegar
+  return d;
+}
+
+vec2 arm(vec3 p, vec3 sh, vec3 el, vec3 wr, mat3 hm, bool band){
+  vec3 back = -uTorM[2];
+  float d = sdRC(p, sh, el, 0.044, 0.034);
+  d = smin(d, sdEll(p - mix(sh, el, 0.12), vec3(0.058)), 0.03);                                      // deltoide
+  d = smin(d, sdCap(p, mix(sh, el, 0.3) - back * 0.008, mix(sh, el, 0.66) - back * 0.008, 0.037), 0.02); // bíceps
+  d = smin(d, sdCap(p, mix(sh, el, 0.22) + back * 0.014, mix(sh, el, 0.6) + back * 0.014, 0.035), 0.02); // tríceps
+  d = smin(d, sdRC(p, el, wr, 0.036, 0.023), 0.014);
+  d = smin(d, sdCap(p, mix(el, wr, 0.08), mix(el, wr, 0.38), 0.037), 0.025);                        // antebraço
+  d = smin(d, handSD((p - wr) * hm), 0.012);
+  vec2 res = vec2(d, SKIN);
+  if (band) res = opU(res, vec2(sdCap(p, mix(el, wr, 0.84), mix(el, wr, 0.9), 0.027), METAL));    // bracelete
+  return res;
+}
+
+// perna nua esculpida; sd = +1 perna esquerda, -1 direita (lado de fora = sd * eixo x do tronco)
+vec2 leg(vec3 p, vec3 hp, vec3 kn, vec3 an, vec3 he, vec3 to, float sd){
+  vec3 back = -uTorM[2];
+  vec3 inner = -uTorM[0] * sd;
+  // coxa: fuso que afina até o joelho
+  float d = sdRC(p, hp, kn, 0.078, 0.046);
+  d = smin(d, sdEll(p - (mix(hp, kn, 0.42) - back * 0.026), vec3(0.062, 0.13, 0.056)), 0.045);        // quadríceps
+  d = smin(d, sdEll(p - (mix(hp, kn, 0.8) + inner * 0.03 - back * 0.018), vec3(0.036, 0.055, 0.04)), 0.03); // vasto medial (gota acima do joelho)
+  d = smin(d, sdEll(p - (mix(hp, kn, 0.25) + inner * 0.035), vec3(0.045, 0.1, 0.05)), 0.04);         // adutores
+  d = smin(d, sdEll(p - (mix(hp, kn, 0.5) + back * 0.03), vec3(0.05, 0.12, 0.045)), 0.04);           // posterior da coxa
+  d = smin(d, sdEll(p - (kn - back * 0.03), vec3(0.03, 0.034, 0.022)), 0.018);                         // patela
+  // canela e panturrilha (duas cabeças do gastrocnêmio)
+  d = smin(d, sdRC(p, kn, an, 0.044, 0.025), 0.02);
+  d = smin(d, sdEll(p - (mix(kn, an, 0.27) + back * 0.024 + inner * 0.014), vec3(0.034, 0.085, 0.036)), 0.03);
+  d = smin(d, sdEll(p - (mix(kn, an, 0.24) + back * 0.022 - inner * 0.014), vec3(0.03, 0.075, 0.034)), 0.03);
+  d = smin(d, sdCap(p, mix(kn, an, 0.12) - back * 0.03, mix(kn, an, 0.75) - back * 0.024, 0.012), 0.02); // crista da tíbia
+  // tornozelo e pé descalço
+  d = smin(d, length(p - (an + inner * 0.02)) - 0.02, 0.012);
+  d = smin(d, length(p - (an - inner * 0.02 + back * 0.004)) - 0.019, 0.012);
+  // pé no próprio referencial: z do calcanhar para os dedos, x para o lado, y para cima
+  vec3 fv = to - he; fv.y = 0.0;
+  vec3 fz = length(fv) > 1e-3 ? normalize(fv) : -uTorM[2];
+  vec3 fx = vec3(fz.z, 0.0, -fz.x) * sd;
+  vec3 fo = vec3(he.x, max(he.y - 0.02, uFloorY), he.z);
+  vec3 lp = vec3(dot(p - fo, fx), p.y - fo.y, dot(p - fo, fz));
+  float ft = sdEll(lp - vec3(0.0, 0.024, 0.1), vec3(0.04, 0.028, 0.115));                 // planta
+  ft = smin(ft, length(lp - vec3(0.0, 0.03, 0.018)) - 0.031, 0.02);                          // calcanhar
+  ft = smin(ft, sdRC(lp, vec3(0.0, 0.05, 0.05), vec3(0.008, 0.028, 0.17), 0.03, 0.022), 0.025); // peito do pé
+  for (int i = 0; i < 5; i++) {                                                               // dedos
+    float fi = float(i);
+    float tx = 0.028 - fi * 0.0145;
+    float tz = 0.205 - fi * fi * 0.0016 - fi * 0.002;
+    ft = smin(ft, sdCap(lp, vec3(tx, 0.016, tz - 0.03), vec3(tx, 0.012, tz), 0.0115 - fi * 0.0009), 0.006);
+  }
+  d = smin(d, ft, 0.025);
+  d = smin(d, sdCap(p, an, fo + fz * 0.05 + vec3(0.0, 0.05, 0.0), 0.028), 0.03);           // liga tornozelo ao pé
+  d = max(d, uFloorY - p.y);
+  return vec2(d, SKIN);
+}
+
+vec2 mapTorso(vec3 p);
+vec2 map(vec3 p){
+  vec2 res = vec2(p.y - uFloorY, FLOOR);
+  // cada grupo só é calculado quando o ponto está perto do seu volume limitante;
+  // longe dele, a distância ao volume já é um limite inferior válido.
+  float bT = length(p - uTorC) - 0.54;
+  float bAL = sdCap(p, uJ[11], uHandTip[0], 0.19), bAR = sdCap(p, uJ[12], uHandTip[1], 0.19);
+  float bLL = min(sdCap(p, uJ[23], uJ[27], 0.21), sdCap(p, uJ[29], uJ[31], 0.17));
+  float bLR = min(sdCap(p, uJ[24], uJ[28], 0.21), sdCap(p, uJ[30], uJ[32], 0.17));
+  vec3 hp = p - uHeadC;
+  float bH = length(hp) - 0.21;
+  const float NEAR = 0.03;
+  if (bT > NEAR) res = opU(res, vec2(bT, SKIN)); else res = opU(res, mapTorso(p));
+  if (bAL > NEAR) res = opU(res, vec2(bAL, SKIN)); else res = opU(res, arm(p, uJ[11], uJ[13], uJ[15], uHandM[0], false));
+  if (bAR > NEAR) res = opU(res, vec2(bAR, SKIN)); else res = opU(res, arm(p, uJ[12], uJ[14], uJ[16], uHandM[1], true));
+  if (bLL > NEAR) res = opU(res, vec2(bLL, SKIN)); else res = opU(res, leg(p, uJ[23], uJ[25], uJ[27], uJ[29], uJ[31], 1.0));
+  if (bLR > NEAR) res = opU(res, vec2(bLR, SKIN)); else res = opU(res, leg(p, uJ[24], uJ[26], uJ[28], uJ[30], uJ[32], -1.0));
+  if (bH > NEAR) res = opU(res, vec2(bH, SKIN)); else res = opU(res, mapHead(hp * uHeadM));
+  return res;
+}
+
+vec2 mapTorso(vec3 p){
+  vec3 q = (p - uTorC) * uTorM;
+  vec3 qa = vec3(abs(q.x), q.y, q.z);
+  // tronco nu esculpido
+  float d = sdEll(q - vec3(0.0, 0.07, -0.005), vec3(0.145, 0.19, 0.103));                     // caixa torácica
+  d = smin(d, sdEll(qa - vec3(0.085, 0.04, -0.045), vec3(0.072, 0.15, 0.06)), 0.04);         // dorsais
+  d = smin(d, sdEll(qa - vec3(0.068, 0.145, 0.066), vec3(0.08, 0.056, 0.045)), 0.022);       // peitorais
+  d = smin(d, sdEll(qa - vec3(0.065, 0.245, -0.03), vec3(0.085, 0.032, 0.05)), 0.04);        // trapézio
+  d = smin(d, sdEll(q - vec3(0.0, -0.09, 0.008), vec3(0.12, 0.15, 0.086)), 0.05);            // abdome
+  d = smin(d, sdEll(qa - vec3(0.1, -0.12, 0.02), vec3(0.038, 0.075, 0.06)), 0.03);           // oblíquos / cinto de Apolo
+  for (int i = 0; i < 3; i++) {                                                               // gomos do abdome
+    float y = 0.012 - float(i) * 0.058;
+    d = smin(d, sdEll(qa - vec3(0.031, y, 0.08), vec3(0.027, 0.024, 0.016)), 0.012);
+  }
+  d = smax(d, -sdEll(q - vec3(0.0, -0.065, 0.092), vec3(0.006, 0.09, 0.007)), 0.014);        // linha alba (suave)
+  d = smax(d, -(length(q - vec3(0.0, -0.15, 0.09)) - 0.007), 0.004);                          // umbigo
+  d = smin(d, sdCap(qa, vec3(0.02, 0.235, 0.058), vec3(0.15, 0.255, 0.02), 0.011), 0.02);    // clavículas
+  d = smin(d, sdEll(q - vec3(0.0, -0.25, 0.0), vec3(0.14, 0.1, 0.095)), 0.05);               // pelve
+  // pescoço com esternocleidomastoideo
+  vec3 shM = (uJ[11] + uJ[12]) * 0.5;
+  vec3 neckTop = uHeadC + uHeadM * vec3(0.0, -0.05, -0.02);
+  float nk = sdRC(p, shM - uTorM[2] * 0.012, neckTop, 0.058, 0.048);
+  vec3 stern = uTorC + uTorM * vec3(0.0, 0.24, 0.065);
+  // presos no alto do pescoço (meio-termo entre cabeça e tronco) para não esticar quando ela gira
+  vec3 latN = normalize(uTorM[0] + uHeadM[0]);
+  vec3 scmT = neckTop + uHeadM[1] * 0.012 - normalize(uTorM[2] + uHeadM[2]) * 0.004;
+  nk = smin(nk, sdCap(p, scmT + latN * 0.046, stern + uTorM[0] * 0.012, 0.0155), 0.022);
+  nk = smin(nk, sdCap(p, scmT - latN * 0.046, stern - uTorM[0] * 0.012, 0.0155), 0.022);
+  d = smin(d, nk, 0.03);
+  vec2 res = vec2(d, SKIN);
+
+  // corrente com medalha
+  vec3 cA = uTorC + uTorM * vec3(0.05, 0.235, 0.055), cB = uTorC + uTorM * vec3(-0.05, 0.235, 0.055);
+  vec3 cM = uTorC + uTorM * vec3(0.0, 0.12, 0.1);
+  float ch = min(sdCap(p, cA, cM, 0.0028), sdCap(p, cB, cM, 0.0028));
+  ch = min(ch, sdCap(p, cM - uTorM[1] * 0.004, cM - uTorM[1] * 0.02, 0.009));
+  res = opU(res, vec2(ch, METAL));
+
+  // glúteos (dão o volume de trás do pano)
+  d = smin(d, sdEll(qa - vec3(0.07, -0.3, -0.06), vec3(0.075, 0.085, 0.065)), 0.04);
+  res = opU(res, vec2(d, SKIN));
+
+  // perizoma: pano enrolado na cintura caindo em pregas verticais, barra diagonal
+  // (mais curta de um lado) e nó no quadril com a ponta pendurada
+  float ang = atan(q.x, q.z);
+  float yTop = -0.165;
+  float hem = -0.395 + 0.06 * clamp(q.x / 0.17, -1.0, 1.0) - 0.025 * smoothstep(0.4, 1.0, cos(ang));
+  float k = clamp((yTop - q.y) / 0.24, 0.0, 1.0);
+  vec2 rr = vec2(0.16, 0.122) * (1.0 + 0.14 * k);
+  float rad = (length(q.xz / rr) - 1.0) * rr.y;
+  // pregas: verticais, mais fundas perto da barra, com largura variando ao redor
+  float pleat = sin(ang * 11.0 + 0.7 * sin(ang * 3.0 + 1.3));
+  rad -= 0.0075 * k * k * pleat * (0.7 + 0.3 * sin(ang * 2.0 + 0.5));
+  float sk = smax(rad, smax(q.y - yTop, hem - q.y, 0.012), 0.012);
+  // cós enrolado
+  float ring = length(vec2((length(q.xz / vec2(0.158, 0.12)) - 1.0) * 0.12, q.y - yTop + 0.006)) - 0.015;
+  float cloth = smin(sk, ring, 0.012);
+  // nó no quadril esquerdo e a ponta do pano caindo ao lado da coxa
+  vec3 kc = vec3(0.148, -0.19, 0.055);
+  cloth = smin(cloth, sdEll(q - kc, vec3(0.03, 0.026, 0.022)), 0.012);
+  // aba achatada: fina para os lados, larga para frente/trás, encostada na lateral do quadril
+  vec3 fq = vec3(0.17 + (q.x - 0.17) * 2.4, q.y, q.z);
+  float fall = sdRC(fq, vec3(0.17, -0.2, 0.05), vec3(0.17, -0.45, 0.03), 0.028, 0.048) / 2.4;
+  fall -= 0.0035 * sin(q.z * 70.0 + 0.6) * smoothstep(-0.22, -0.4, q.y);
+  cloth = smin(cloth, fall, 0.014);
+  res = opU(res, vec2(cloth, CLOTH));
+  return res;
+}
+
+vec3 calcNormal(vec3 p){
+  const vec2 k = vec2(1.0, -1.0); const float e = 0.0006;
+  return normalize(k.xyy * map(p + k.xyy * e).x + k.yyx * map(p + k.yyx * e).x +
+                   k.yxy * map(p + k.yxy * e).x + k.xxx * map(p + k.xxx * e).x);
+}
+float softShadow(vec3 ro, vec3 rd){
+  float res = 1.0, t = 0.01;
+  for (int i = 0; i < 16; i++) {
+    float h = map(ro + rd * t).x;
+    res = min(res, 14.0 * h / t);
+    t += clamp(h, 0.012, 0.12);
+    if (res < 0.002 || t > 1.6) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+float ao(vec3 p, vec3 n){
+  float o = 0.0, s = 1.0;
+  for (int i = 1; i <= 3; i++) { float h = 0.016 * float(i); o += (h - map(p + n * h).x) * s; s *= 0.7; }
+  return clamp(1.0 - 4.0 * o, 0.0, 1.0);
+}
+vec2 boxHit(vec3 ro, vec3 rd){
+  vec3 inv = 1.0 / rd; vec3 t0 = (uBoxMin - ro) * inv, t1 = (uBoxMax - ro) * inv;
+  vec3 tn = min(t0, t1), tf = max(t0, t1);
+  return vec2(max(max(tn.x, tn.y), tn.z), min(min(tf.x, tf.y), tf.z));
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy / uCells) * 2.0 - 1.0;
+  float aspect = uCells.x / uCells.y;
+  vec3 rd = normalize(uCamM * vec3(uv.x * aspect * uTanF, uv.y * uTanF, -1.0));
+  vec3 ro = uCamPos;
+  vec2 bh = boxHit(ro, rd);
+  float lum = 0.0;
+  if (uExposure > 0.01 && bh.y > max(bh.x, 0.0)) {
+    float t = max(bh.x, 0.0); vec2 h = vec2(0.0); bool hit = false;
+    for (int i = 0; i < 90; i++) {
+      h = map(ro + rd * t);
+      if (h.x < 0.0005 * t) { hit = true; break; }
+      t += h.x * 0.85;
+      if (t > bh.y) break;
+    }
+    if (hit) {
+      vec3 p = ro + rd * t, n = calcNormal(p), v = -rd;
+      float m = h.y;
+      // tudo é mármore, exceto os óculos (pedra escura polida) e o metal
+      float alb = m == SKIN ? 0.9 : m == CLOTH ? 0.82 : m == HAIR ? 0.8 :
+                  m == GLASS ? 0.08 : m == METAL ? 0.85 : 0.3;
+      float shin = m == GLASS ? 90.0 : m == METAL ? 60.0 : 14.0;
+      float ks = m == GLASS ? 1.5 : m == METAL ? 1.2 : 0.08;
+      vec3 L = normalize(uLight);
+      float nl = dot(n, L);
+      float dif = max((nl + 0.1) / 1.1, 0.0);            // terminador suave do mármore
+      float sh = nl > -0.1 ? softShadow(p + n * 0.002, L) : 0.0;
+      alb *= 0.94 + 0.06 * sin(dot(p, vec3(31.0, 17.0, 23.0)) + 2.0 * sin(p.y * 47.0 + p.x * 13.0)); // veios
+      float occ = ao(p, n);
+      vec3 hv = normalize(L + v);
+      float spec = pow(max(dot(n, hv), 0.0), shin) * ks;
+      float fill = max(dot(n, normalize(vec3(-0.7, 0.2, 0.6))), 0.0) * 0.07;
+      float rimL = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, normalize(vec3(-0.8, 0.3, -0.5))), 0.0) * 0.35;
+      lum = alb * (dif * sh * 1.25 + fill) * (0.35 + 0.65 * occ) + spec * sh + rimL * occ;
+      lum *= uExposure;
+      if (m == FLOOR) lum = floorBase(p, rd.y) * (0.25 + 0.75 * sh) * occ;
+    } else if (rd.y < 0.0) {
+      lum = floorBase(ro + rd * ((uFloorY - ro.y) / rd.y), rd.y);
+    }
+  } else if (rd.y < 0.0) {
+    lum = floorBase(ro + rd * ((uFloorY - ro.y) / rd.y), rd.y);
+  }
+  lum = pow(clamp(lum, 0.0, 1.5), 1.2);   // médios mais escuros: mais drama
+  outColor = vec4(lum, 0.0, 0.0, 1.0);
+}`;
+
+// ---------------------------------------------------------------------
+//  Dithering: matriz de Bayer 8x8, pontos quadrados com vão
+// ---------------------------------------------------------------------
+const DITHER_FS = `#version 300 es
+precision highp float;
+out vec4 outColor;
+uniform sampler2D uTex; uniform sampler2D uAtlas;
+uniform vec2 uCells; uniform float uDot; uniform vec3 uInk; uniform float uGap;
+uniform int uModeA; uniform int uModeB; uniform float uMix;
+const float RAMPN = 10.0, GLYPHS = 14.0;
+float b2(vec2 a){ a = floor(a); return fract(dot(a, vec2(0.5, a.y * 0.75))); }
+float b4(vec2 a){ return b2(0.5 * a) * 0.25 + b2(a); }
+float b8(vec2 a){ return b4(0.5 * a) * 0.25 + b2(a); }
+float lumAt(vec2 t){ return texture(uTex, (t + 0.5) / uCells).r; }
+
+// 0: pontos quadrados (1 ponto = 1 texel)
+float dots(vec2 fc){
+  vec2 c = floor(fc / uDot);
+  float on = step(b8(c) + 0.008, lumAt(c));
+  vec2 f = fract(fc / uDot);
+  return on * step(f.x, 1.0 - uGap) * step(f.y, 1.0 - uGap);
+}
+// 1: braille — cada caractere agrupa 2x4 texels em pontos redondos
+float braille(vec2 fc){
+  vec2 csz = vec2(2.0, 4.0) * uDot;
+  vec2 cc = floor(fc / csz), f = fract(fc / csz);
+  vec2 sub = floor(f * vec2(2.0, 4.0));
+  vec2 t = cc * vec2(2.0, 4.0) + sub;
+  float on = step(b8(t) + 0.008, lumAt(t));
+  vec2 sf = fract(f * vec2(2.0, 4.0)) - 0.5;
+  vec2 pull = (sub - vec2(0.5, 1.5)) * 0.14;        // aproxima os pontos do centro do caractere
+  return on * (1.0 - smoothstep(0.3, 0.38, length(sf + pull)));
+}
+// 2: símbolos — rampa de densidade + traços seguindo as bordas
+float glyphs(vec2 fc){
+  float cs = uDot * 3.0;                      // célula de 3x3 texels: glifo legível
+  vec2 cc = floor(fc / cs), f = fract(fc / cs);
+  vec2 t = cc * 3.0;
+  float l = 0.0;
+  for (int y = 0; y < 3; y++) for (int x = 0; x < 3; x++) l += lumAt(t + vec2(x, y));
+  l /= 9.0;
+  float gx = lumAt(t + vec2(3.0, 1.0)) + lumAt(t + vec2(3.0, 2.0)) - lumAt(t + vec2(-1.0, 1.0)) - lumAt(t + vec2(-1.0, 2.0));
+  float gy = lumAt(t + vec2(1.0, 3.0)) + lumAt(t + vec2(2.0, 3.0)) - lumAt(t + vec2(1.0, -1.0)) - lumAt(t + vec2(2.0, -1.0));
+  float lv = clamp(l * 1.35, 0.0, 1.0) * (RAMPN - 1.0) + (b4(cc) - 0.5) * 0.8;
+  float idx = clamp(floor(lv + 0.5), 0.0, RAMPN - 1.0);
+  if (length(vec2(gx, gy)) * 0.5 > 0.3 && l > 0.08 && l < 0.85) {
+    float a = mod(atan(gy, gx), 3.14159265);
+    idx = RAMPN + (a < 0.3927 || a > 2.7489 ? 0.0 : a < 1.1781 ? 3.0 : a < 1.9635 ? 2.0 : 1.0); // | \ - /
+  }
+  float g = texture(uAtlas, vec2((idx + f.x) / GLYPHS, 1.0 - f.y)).r;
+  return smoothstep(0.12, 0.5, g);
+}
+float mode(int m, vec2 fc){ return m == 0 ? dots(fc) : m == 1 ? braille(fc) : glyphs(fc); }
+
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  float v = mode(uModeA, fc);
+  if (uMix > 0.0) {   // transição em blocos (dissolve digital)
+    vec2 blk = floor(fc / (uDot * 4.0));
+    float hs = fract(sin(dot(blk, vec2(12.9898, 78.233))) * 43758.5453);
+    if (hs < uMix) v = mode(uModeB, fc);
+  }
+  outColor = vec4(uInk * v, 1.0);
+}`;
+
+// ---------------------------------------------------------------------
+//  Abertura: dois koi nadando em espiral (yin-yang), desenhados na mesma
+//  grade de pontos. Corpo branco com manchas, nadadeiras longas em meio-tom
+//  (vira xadrez no dithering) com contorno claro, ondas onde o cursor passa.
+// ---------------------------------------------------------------------
+const NSEG = 24;
+const FISH_FS = `#version 300 es
+precision highp float;
+out vec4 outColor;
+const int NS = ${NSEG};
+uniform vec2 uCells; uniform float uAspect; uniform float uTime; uniform float uFishA;
+uniform vec2 uSp[NS * 2];     // espinha de cada peixe (cabeça -> ponta da cauda), unidades de tela (altura = 2)
+uniform float uLen[2];        // comprimento de cada peixe
+uniform vec4 uFin[4];         // nadadeiras peitorais: base xy, direção xy
+uniform vec2 uEye[4];
+uniform vec3 uBound[2];       // círculo que contém cada peixe (centro, raio)
+uniform vec4 uRip[8];         // ondas: centro xy, idade, força
+uniform int uTop;             // qual peixe passa por cima
+
+float h2(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h2(i), h2(i + vec2(1, 0)), f.x), mix(h2(i + vec2(0, 1)), h2(i + vec2(1, 1)), f.x), f.y);
+}
+
+// distância à espinha, posição ao longo dela (0 cabeça .. 1 cauda) e lado
+vec3 spine(int f, vec2 p){
+  float best = 1e9, bt = 0.0, bs = 1.0;
+  for (int i = 0; i < NS - 1; i++) {
+    vec2 a = uSp[f * NS + i], b = uSp[f * NS + i + 1];
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
+    vec2 d = pa - ba * h; float l = dot(d, d);
+    if (l < best) { best = l; bt = (float(i) + h) / float(NS - 1); bs = ba.x * pa.y - ba.y * pa.x >= 0.0 ? 1.0 : -1.0; }
+  }
+  return vec3(sqrt(best), bt, bs);
+}
+
+// luminância e cobertura de um peixe no ponto p
+vec2 fish(int f, vec2 p, float px){
+  if (length(p - uBound[f].xy) > uBound[f].z) return vec2(0.0);
+  float L = uLen[f];
+  vec3 s = spine(f, p);
+  float d = s.x, t = s.y, sd = s.x * s.z;
+  float lum = 0.0, cov = 0.0;
+
+  // cauda: duas fitas longas que seguem o rastro do nado, com a membrana entre elas
+  if (t > 0.5 && t < 0.995) {
+    float k = smoothstep(0.5, 0.9, t);
+    float o = L * (0.006 + 0.07 * k) * (1.0 + 0.3 * sin(t * 9.0 - uTime * 2.6 + float(f) * 2.0));
+    float th = L * (0.02 * k * (1.0 - smoothstep(0.82, 0.99, t)) + 0.0035);
+    float e = abs(abs(sd) - o) - th;
+    float rays = 0.5 + 0.5 * sin(t * 90.0 - abs(sd) / L * 40.0);
+    if (e < 0.0) { lum = e > -px * 1.1 ? 0.95 : 0.42 + 0.1 * rays; cov = 1.0; }
+    else if (abs(sd) < o) {
+      // membrana translúcida: só fios finos acompanhando o nado
+      float strand = abs(fract(abs(sd) / max(o, 1e-4) * 2.0 + 0.5) - 0.5);
+      lum = strand < 0.07 ? 0.55 : 0.0; cov = 0.4;
+    }
+  }
+  // nadadeiras peitorais (batem devagar)
+  for (int j = 0; j < 2; j++) {
+    vec4 F = uFin[f * 2 + j];
+    vec2 q = p - F.xy, dir = F.zw, nr = vec2(-dir.y, dir.x);
+    float fl = L * 0.1, fw = L * 0.034;
+    vec2 lq = vec2(dot(q, dir) - fl, dot(q, nr));
+    float e = (length(lq / vec2(fl, fw)) - 1.0) * fw;
+    if (e < 0.0) {
+      float rays = 0.5 + 0.5 * sin(atan(lq.y, lq.x + fl) * 22.0);
+      lum = e > -px * 1.1 ? 0.95 : 0.38 + 0.14 * rays; cov = 1.0;
+    }
+  }
+  // corpo por cima das nadadeiras
+  float rb = L * 0.086 * sqrt(clamp(t / 0.1, 0.0, 1.0)) * (1.0 - 0.86 * smoothstep(0.2, 0.62, t));
+  float eb = d - rb;
+  if (t < 0.64 && eb < 0.0) {
+    float n = sd / max(rb, 1e-4);
+    float shade = 0.8 + 0.2 * (1.0 - n * n);
+    float spot = vnoise(vec2(t * 15.0, n * 2.0) + float(f) * 31.0);
+    float v = shade;
+    if (f == 0) { if (spot > 0.64 && t > 0.21) v = 0.04; }        // koi branco com manchas escuras
+    else if (t > 0.18) { if (spot > 0.6) v = 0.5; if (spot > 0.8) v = 1.0; }   // koi mesclado em meio-tom
+    if (eb > -px * 1.0) v = 0.0;                                   // vão escuro no contorno
+    lum = v; cov = 1.0;
+  } else if (t < 0.64 && eb < px * 1.2) { lum = 0.9; cov = 1.0; }  // linha clara por fora
+  // olhos
+  for (int j = 0; j < 2; j++) if (length(p - uEye[f * 2 + j]) < L * 0.017) { lum = 0.0; cov = 1.0; }
+  return vec2(lum, cov);
+}
+
+void main(){
+  vec2 uv = gl_FragCoord.xy / uCells * 2.0 - 1.0;
+  vec2 p = vec2(uv.x * uAspect, uv.y);
+  float px = 2.0 / uCells.y;
+  vec2 a = fish(uTop, p, px), b = fish(1 - uTop, p, px);
+  float lum = a.y > 0.0 ? max(a.x, b.x * (1.0 - a.y)) : b.x;
+  if (a.y > 0.0 && a.y < 1.0) lum = max(a.x, b.x);
+  // ondas na água onde o cursor passou
+  float rip = 0.0;
+  for (int i = 0; i < 8; i++) {
+    vec4 R = uRip[i];
+    if (R.w <= 0.0) continue;
+    float r = length(p - R.xy), rad = 0.06 + R.z * 0.42;
+    float w = px * (1.3 + R.z * 2.0);
+    rip += exp(-pow((r - rad) / w, 2.0)) * R.w * (1.0 - R.z / 1.8);
+    rip += 0.5 * exp(-pow((r - rad * 0.6) / w, 2.0)) * R.w * (1.0 - R.z / 1.8);
+  }
+  // partículas em suspensão na água
+  vec2 g = floor((p + vec2(uTime * 0.012, uTime * 0.02)) * 38.0);
+  float speck = h2(g) > 0.994 ? 0.2 * (0.5 + 0.5 * sin(uTime * 1.3 + h2(g + 3.0) * 6.28)) : 0.0;
+  lum = max(lum, min(rip, 0.8));
+  if (a.y + b.y <= 0.0) lum = max(lum, speck);
+  outColor = vec4(vec3(lum * uFishA), 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fs, vs = VS) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aPos'); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name.replace('[0]', '')] = gl.getUniformLocation(p, info.name); }
+  return { p, u };
+}
+const scene = program(SCENE_FS), dither = program(DITHER_FS), fishP = program(FISH_FS);
+const vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const tex = gl.createTexture(), fbo = gl.createFramebuffer();
+
+// atlas de glifos monoespaçados: rampa " .:-=+*#%@" + traços de borda "| / - \"
+const GLYPH_STR = ' .:-=+*#%@|/-' + String.fromCharCode(92);
+const atlasTex = gl.createTexture();
+{
+  const S = 64, ac = document.createElement('canvas');
+  ac.width = S * GLYPH_STR.length; ac.height = S;
+  const a2 = ac.getContext('2d');
+  a2.fillStyle = '#000'; a2.fillRect(0, 0, ac.width, ac.height);
+  a2.fillStyle = '#fff'; a2.textAlign = 'center'; a2.textBaseline = 'middle';
+  a2.font = '400 54px "JetBrains Mono", Consolas, "DejaVu Sans Mono", "Liberation Mono", Menlo, monospace';
+  [...GLYPH_STR].forEach((ch, k) => a2.fillText(ch, k * S + S / 2, S / 2 + 2));
+  gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ac);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+// modos: 0 pontos, 1 braille, 2 símbolos. "auto" alterna sozinho a cada ~7 s.
+const MODES = ['pontos', 'braille', 'símbolos'];
+let modeSel = -1; // -1 = auto
+const MODE_PERIOD = 7, MODE_FADE = 0.9;
+function modeState(time) {
+  if (modeSel >= 0) return { a: modeSel, b: modeSel, mix: 0 };
+  const k = Math.floor(time / MODE_PERIOD), r = time - k * MODE_PERIOD;
+  const a = k % 3, b = (k + 1) % 3;
+  const mix = r > MODE_PERIOD - MODE_FADE ? (r - (MODE_PERIOD - MODE_FADE)) / MODE_FADE : 0;
+  return { a, b, mix };
+}
+let W, H, dpr, dotPx = 0, cellsX, cellsY, manualDot = false;
+const params = new URLSearchParams(location.search);
+if (params.has('clean')) document.getElementById('hint').style.display = 'none';
+if (params.has('dot')) { dotPx = parseFloat(params.get('dot')); manualDot = true; }
+
+function layout() {
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  W = Math.floor(innerWidth * dpr); H = Math.floor(innerHeight * dpr);
+  cv.width = W; cv.height = H;
+  if (!dotPx) dotPx = Math.max(3, Math.round(H / 260));
+  cellsX = Math.ceil(W / dotPx); cellsY = Math.ceil(H / dotPx);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cellsX, cellsY, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+// ---------------------------------------------------------------------
+//  Vetores e movimento
+// ---------------------------------------------------------------------
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1e-9; return [a[0] / l, a[1] / l, a[2] / l]; };
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const ease = (t) => t * t * (3 - 2 * t);
+
+const M = window.MOTION;
+function poseAt(f) {
+  f = clamp(f, 0, M.n - 1);
+  const i = Math.floor(f), j = Math.min(M.n - 1, i + 1), t = f - i, out = [];
+  for (let k = 0; k < 33; k++) {
+    const a = (i * 33 + k) * 3, b = (j * 33 + k) * 3;
+    out.push([0, 1, 2].map((c) => M.data[a + c] + (M.data[b + c] - M.data[a + c]) * t));
+  }
+  return out;
+}
+// base ortonormal (colunas: direita, cima, frente) a partir de um "direita" e um "cima" aproximados
+function basis(right, up) {
+  const r = norm(right);
+  const u = norm(sub(up, mul(r, dot3(up, r))));
+  const f = cross(r, u);
+  return [r, u, f];
+}
+const flat3 = (m) => new Float32Array([...m[0], ...m[1], ...m[2]]);
+
+// ---------------------------------------------------------------------
+//  Câmera
+// ---------------------------------------------------------------------
+const CAMS = [
+  { name: 'auto' },
+  { name: 'corpo inteiro', h: 2.05, y: -0.05 },
+  { name: 'meio corpo', h: 1.2, y: 0.36 },
+  { name: 'rosto', h: 0.42, y: 0.6 },
+];
+let camMode = 0, camH = 2.05, camY = -0.05;
+const FOV = (28 * Math.PI) / 180;
+let lightSide = 1;
+const INKS = [[0.93, 0.92, 0.88], [1.0, 0.83, 0.6], [0.62, 0.85, 1.0], [1.0, 0.42, 0.36]];
+let inkI = 0;
+
+// ---------------------------------------------------------------------
+//  Loop
+// ---------------------------------------------------------------------
+// Duas cenas: peixes (want = 0) e estátua dançando (want = 1). "col" anda até o alvo:
+// 0 -> 1 os peixes espiralam para o centro e viram a estátua, 1 -> 0 o contrário.
+// O ciclo automático segue a música (trecho 3:14–3:55 em loop, 41 s): os peixes ficam
+// na tela de 3:16 a 3:45 (onde aparecem as legendas) e a estátua dança no fim do trecho.
+// Um clique troca na hora e segura a cena escolhida por HOLD s.
+const DUR = M.n / M.fps, CONV = 3.2, DISP = 2.6, HOLD = 25;
+const SONG0 = 194, LOOP_LEN = 41;            // início do loop na música (3:14) e duração
+const CLIP_OFS = 193.5;                      // musica.mp3 começa em 3:13.5
+// estátua: forma em 3:45.2, dança ~6 s e se desfaz a tempo de os peixes estarem inteiros em 3:16
+const STATUE_FROM = 31.2, STATUE_TO = 40.4;  // tempo no loop em que a estátua é chamada / dispensada
+let clock = 0, last = performance.now(), paused = false, fpsAcc = 0, fpsN = 0;
+let want = 0, col = 0, danceT = 0, holdUntil = 0;
+
+function toggleScene() { want = want ? 0 : 1; holdUntil = clock + HOLD; }
+
+function stepScene(dt, m) {
+  if (clock >= holdUntil) want = m >= STATUE_FROM && m < STATUE_TO ? 1 : 0;
+  if (col < want) col = Math.min(1, col + dt / CONV);
+  else if (col > want) col = Math.max(0, col - dt / DISP);
+  if (col >= 1) danceT += dt;
+  if (col <= 0) danceT = 0;
+}
+
+function phase(time) {
+  const c = col, forming = want === 1;
+  const name = c <= 0 ? 'fish' : c >= 1 ? 'dance' : forming ? 'conv' : 'disp';
+  const intro = ease(Math.min(1, time / 2));
+  const alpha = (1 - ease(clamp((c - 0.55) / 0.45, 0, 1))) * intro;
+  const exposure = forming ? ease(clamp((c - 0.45) / 0.55, 0, 1)) : ease(clamp((c - 0.55) / 0.45, 0, 1));
+  return { name, collapse: c, alpha, exposure, f: (danceT * M.fps) % M.n, ptime: time };
+}
+
+// ---------------------------------------------------------------------
+//  Música: Web Audio com loop exato entre 3:14 e 3:55
+// ---------------------------------------------------------------------
+let actx = null, asrc = null, aStart = 0, gainN = null, muted = false, audioReady = false;
+const VOL_STEPS = 10;
+let volume = (() => { const v = parseFloat(localStorage.getItem('dither.vol')); return isFinite(v) ? clamp(v, 0, 1) : 0.8; })();
+muted = localStorage.getItem('dither.muted') === '1';
+(async () => {
+  if (!window.MUSIC_B64) return;
+  try {
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const bin = Uint8Array.from(atob(window.MUSIC_B64), (c) => c.charCodeAt(0));
+    const buf = await actx.decodeAudioData(bin.buffer);
+    gainN = actx.createGain(); gainN.gain.value = muted ? 0 : volume * volume; gainN.connect(actx.destination);
+    asrc = actx.createBufferSource(); asrc.buffer = buf; asrc.loop = true;
+    asrc.loopStart = SONG0 - CLIP_OFS; asrc.loopEnd = SONG0 - CLIP_OFS + LOOP_LEN;
+    asrc.connect(gainN); asrc.start(0, SONG0 - CLIP_OFS); aStart = actx.currentTime;
+    audioReady = true;
+    actx.resume().catch(() => {});
+  } catch (err) { console.warn('áudio indisponível', err); }
+})();
+// o navegador só libera o som depois de uma interação; o primeiro clique/tecla liga
+function unlockAudio() { if (actx && actx.state !== 'running') actx.resume().catch(() => {}); }
+addEventListener('pointerdown', unlockAudio); addEventListener('keydown', unlockAudio);
+let fallbackT = 0;
+// tempo dentro do loop (0 = 3:14). Sem som liberado, segue o relógio da animação.
+function loopTime() {
+  if (audioReady && actx.state === 'running') return ((actx.currentTime - aStart) % LOOP_LEN + LOOP_LEN) % LOOP_LEN;
+  return fallbackT % LOOP_LEN;
+}
+
+// ---------------------------------------------------------------------
+//  Legendas (web/letra.txt -> window.LYRICS). Só aparecem com os peixes,
+//  entre 3:16 e 3:45. Linhas com [m:ss] usam esse tempo; as outras são
+//  distribuídas por igual dentro da janela.
+// ---------------------------------------------------------------------
+const LYR_A = 3 * 60 + 16, LYR_B = 3 * 60 + 45;
+const lyrics = (() => {
+  const raw = (window.LYRICS || '').split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('#'));
+  const out = raw.map((s) => {
+    const m = s.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+    return m ? { t: +m[1] * 60 + +m[2], text: m[3] } : { t: null, text: s };
+  }).filter((l) => l.text);
+  const free = out.filter((l) => l.t === null);
+  free.forEach((l, i) => { l.t = LYR_A + (i * (LYR_B - LYR_A)) / free.length; });
+  out.sort((a, b) => a.t - b.t);
+  out.forEach((l, i) => { l.end = Math.min(LYR_B, i + 1 < out.length ? out[i + 1].t : LYR_B); });
+  return out.filter((l) => l.t < LYR_B && l.end > LYR_A);
+})();
+const lyrEl = document.getElementById('lyric');
+// tempo atual da música em m:ss.s (aparece no painel da tecla D, útil para marcar as legendas)
+function songClock() { const t = SONG0 + loopTime(); return `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`; }
+let lyrShown = '';
+function updateLyrics(m, vis) {
+  const song = SONG0 + m;
+  const l = lyrics.find((x) => song >= x.t && song < x.end);
+  let txt = '', op = 0;
+  if (l && vis > 0.01) {
+    const age = song - l.t, left = l.end - song;
+    const n = Math.min(l.text.length, Math.floor(age * 30));   // efeito máquina de escrever
+    txt = l.text.slice(0, n) + (n < l.text.length ? '▌' : '');
+    op = vis * Math.min(1, age / 0.25) * Math.min(1, left / 0.35);
+  }
+  if (txt !== lyrShown) { lyrEl.textContent = txt; lyrShown = txt; }
+  lyrEl.style.opacity = op.toFixed(3);
+}
+
+// ---------------------------------------------------------------------
+//  Peixes: dois koi orbitando o mesmo centro em fases opostas (yin-yang),
+//  com o raio respirando (espiral). Seguem o cursor e fogem de movimentos bruscos.
+// ---------------------------------------------------------------------
+const v2 = {
+  add: (a, b) => [a[0] + b[0], a[1] + b[1]], sub: (a, b) => [a[0] - b[0], a[1] - b[1]],
+  mul: (a, k) => [a[0] * k, a[1] * k], len: (a) => Math.hypot(a[0], a[1]),
+  norm: (a) => { const l = Math.hypot(a[0], a[1]) || 1e-9; return [a[0] / l, a[1] / l]; },
+};
+const FISH_L = 1.5;
+let orbitA = 0, fishC = [0, 0.04], mouseV = [0, 0], mouseVT = 0;
+const fishes = [0, 1].map((i) => {
+  const a = i * Math.PI, R = 0.55, pts = [];
+  for (let k = 0; k < NSEG; k++) {
+    const b = a - (k * FISH_L) / (NSEG - 1) / R;
+    pts.push([Math.cos(b) * R, Math.sin(b) * R]);
+  }
+  return { pts, ang: a + Math.PI / 2, speed: 0.5, flee: 0, render: pts.map((p) => p.slice()) };
+});
+const spBuf = new Float32Array(NSEG * 2 * 2), finBuf = new Float32Array(16), eyeBuf = new Float32Array(8);
+const boundBuf = new Float32Array(6), lenBuf = new Float32Array(2);
+const ripples = []; // {x, y, t, s}
+const ripBuf = new Float32Array(32);
+let lastRip = -1;
+
+function stepFish(dt, ph, aspect, mView, mouseActive) {
+  const c = ph.collapse;
+  const L = FISH_L * (1 - 0.6 * ease(c));
+  // o centro da órbita vai até o cursor (curiosidade) e volta devagar quando ele sai
+  const home = [0, 0.04];
+  const goal = mouseActive && c < 0.3 ? [clamp(mView[0], -aspect + 0.8, aspect - 0.8), clamp(mView[1], -0.3, 0.3)] : home;
+  const kc = 1 - Math.exp(-dt * (mouseActive ? 0.9 : 0.4));
+  fishC = v2.add(fishC, v2.mul(v2.sub(goal, fishC), kc));
+  const omega = 0.7 * (1 + 2.2 * c);
+  orbitA += dt * omega;
+  const R = (0.63 + 0.14 * Math.sin(clock * 0.27) + 0.04 * Math.sin(clock * 0.83)) * (1 - ease(c));
+  const mSpeed = v2.len(mouseV) * (performance.now() - mouseVT < 120 ? 1 : 0);
+  fishes.forEach((F, i) => {
+    const head = F.pts[0];
+    const ta = orbitA + i * Math.PI + 0.75;
+    const target = v2.add(fishC, [Math.cos(ta) * R * 1.12, Math.sin(ta) * R]);
+    let desired = v2.norm(v2.sub(target, head));
+    // susto: cursor rápido perto da cabeça -> foge com um impulso
+    if (mouseActive && mSpeed > 1.6 && v2.len(v2.sub(mView, head)) < 0.38 && c < 0.3) F.flee = 1;
+    if (F.flee > 0) {
+      const away = v2.norm(v2.sub(head, mView));
+      desired = v2.norm(v2.add(v2.mul(away, F.flee), v2.mul(desired, 1 - F.flee)));
+      F.flee = Math.max(0, F.flee - dt * 0.9);
+    }
+    const wa = Math.atan2(desired[1], desired[0]);
+    let da = wa - F.ang; da = Math.atan2(Math.sin(da), Math.cos(da));
+    const turn = 2.0 + 3.0 * F.flee + 2.5 * c;
+    F.ang += clamp(da, -turn * dt, turn * dt);
+    const dist = v2.len(v2.sub(target, head));
+    // anda na mesma velocidade da órbita; acelera só quando está longe do alvo ou assustado
+    const spT = (Math.max(0.22, omega * R * 1.06) + 0.8 * clamp(dist - 0.12, 0, 1)) * (1 + 1.6 * F.flee);
+    F.speed += (spT - F.speed) * (1 - Math.exp(-dt * 2));
+    F.pts[0] = v2.add(head, [Math.cos(F.ang) * F.speed * dt, Math.sin(F.ang) * F.speed * dt]);
+    // espinha: corrente de segmentos que segue a cabeça
+    const seg = L / (NSEG - 1);
+    for (let k = 1; k < NSEG; k++) {
+      const d = v2.sub(F.pts[k], F.pts[k - 1]);
+      F.pts[k] = v2.add(F.pts[k - 1], v2.mul(v2.norm(d), seg));
+    }
+    // ondulação do nado (cresce em direção à cauda)
+    const freq = 5 + 6 * F.speed;
+    F.phase = (F.phase || 0) + dt * freq;
+    for (let k = 0; k < NSEG; k++) {
+      const a = F.pts[Math.max(0, k - 1)], b = F.pts[Math.min(NSEG - 1, k + 1)];
+      const tg = v2.norm(v2.sub(a, b)), nr = [-tg[1], tg[0]];
+      const u = k / (NSEG - 1);
+      const amp = L * 0.045 * Math.pow(u, 1.3) * (0.6 + 0.6 * F.speed);
+      F.render[k] = v2.add(F.pts[k], v2.mul(nr, amp * Math.sin(u * 5.5 - F.phase)));
+      spBuf.set(F.render[k], (i * NSEG + k) * 2);
+    }
+    // nadadeiras peitorais, olhos e círculo limitante
+    const kf = 4, P0 = F.render[kf];
+    const tg = v2.norm(v2.sub(F.render[kf - 1], F.render[kf + 1])), nr = [-tg[1], tg[0]];
+    const back = v2.mul(tg, -1), flap = 0.6 + 0.22 * Math.sin(F.phase * 0.45 + i);
+    [-1, 1].forEach((s, j) => {
+      const base = v2.add(P0, v2.mul(nr, s * L * 0.07));
+      const dir = v2.norm(v2.add(v2.mul(back, Math.cos(flap)), v2.mul(nr, s * Math.sin(flap))));
+      finBuf.set([...base, ...dir], (i * 2 + j) * 4);
+      const e0 = F.render[1], e1 = F.render[2];
+      const te = v2.norm(v2.sub(e0, e1)), ne = [-te[1], te[0]];
+      eyeBuf.set(v2.add(v2.add(e0, v2.mul(v2.sub(e1, e0), 0.5)), v2.mul(ne, s * L * 0.05)), (i * 2 + j) * 2);
+    });
+    let cx = 0, cy = 0;
+    F.render.forEach((p) => { cx += p[0]; cy += p[1]; });
+    cx /= NSEG; cy /= NSEG;
+    let r = 0;
+    F.render.forEach((p) => { r = Math.max(r, Math.hypot(p[0] - cx, p[1] - cy)); });
+    boundBuf.set([cx, cy, r + L * 0.2], i * 3);
+    lenBuf[i] = L;
+  });
+}
+
+// ---- cursor: alvo dos peixes, ondas na água e olhar da estátua ----
+let mouse = null, mouseT = -1e9, lookW = 0, lookDir = null, lastMove = null;
+function pointerNDC(e) { return [(e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2]; }
+cv.addEventListener('pointermove', (e) => {
+  const [x, y] = pointerNDC(e), now = performance.now();
+  const asp = innerWidth / innerHeight;
+  if (lastMove) {
+    const d = Math.max(8, now - lastMove.t) / 1000;
+    const v = [((x - lastMove.x) * asp) / d, (y - lastMove.y) / d];
+    mouseV = v2.add(v2.mul(mouseV, 0.6), v2.mul(v, 0.4)); mouseVT = now;
+  }
+  lastMove = { x, y, t: now };
+  mouse = [x, y]; mouseT = now;
+  if (clock - lastRip > 0.16) {
+    lastRip = clock;
+    ripples.push({ x: x * asp, y, t: clock, s: clamp(0.25 + v2.len(mouseV) * 0.12, 0.25, 0.8) });
+    if (ripples.length > 8) ripples.shift();
+  }
+});
+cv.addEventListener('pointerleave', () => { mouseT = -1e9; });
+cv.addEventListener('click', (e) => {
+  const [x, y] = pointerNDC(e), asp = innerWidth / innerHeight;
+  ripples.push({ x: x * asp, y, t: clock, s: 1 }); if (ripples.length > 8) ripples.shift();
+  toggleScene();
+});
+function fillRipples() {
+  ripBuf.fill(0);
+  ripples.forEach((r, i) => {
+    const age = clock - r.t;
+    if (age < 0 || age > 1.8) return;
+    ripBuf.set([r.x, r.y, age, r.s], i * 4);
+  });
+}
+
+// rotação de v em torno do eixo unitário k (Rodrigues)
+function rotate(v, k, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return add(add(mul(v, c), mul(cross(k, v), s)), mul(k, dot3(k, v) * (1 - c)));
+}
+
+// referencial estável da mão: dedos seguem o antebraço + pontos da mão, lado = mínimo -> indicador,
+// palma pela regra da mão (espelhada entre esquerda e direita)
+function handFrame(P, el, wr, pk, ix, sgn, torF) {
+  const fore = norm(sub(P[wr], P[el]));
+  const kn = mix(P[pk], P[ix], 0.5);
+  const dir = norm(add(mul(fore, 0.55), mul(norm(sub(kn, P[wr])), 0.45)));
+  let side = sub(P[ix], P[pk]);
+  side = sub(side, mul(dir, dot3(side, dir)));
+  if (Math.hypot(...side) < 0.008) side = cross(dir, torF);
+  side = norm(side);
+  const palm = mul(cross(side, dir), sgn);
+  return { m: [side, palm, dir], tip: add(P[wr], mul(dir, 0.18)) };
+}
+
+function frame(now) {
+  const dt = clamp((now - last) / 1000, 0, 0.1); last = now;
+  if (!paused) { clock += dt; fallbackT += dt; }
+  const loopM = loopTime();
+  if (!paused) stepScene(dt, loopM);
+  const ph = phase(clock);
+  const P = poseAt(ph.f);
+
+  const shM = mix(P[11], P[12], 0.5), hipM = mix(P[23], P[24], 0.5);
+  const tor = basis(sub(P[11], P[12]), sub(shM, hipM));
+  const torC = mix(hipM, shM, 0.5);
+  const earM = mix(P[7], P[8], 0.5);
+  const hr = norm(sub(P[7], P[8]));
+  let hf = sub(P[0], earM); hf = norm(sub(hf, mul(hr, dot3(hf, hr))));
+  const hu = cross(hf, hr);
+  let head = [hr, hu, hf];
+  let headC = add(add(earM, mul(hu, 0.03)), mul(hf, -0.012));
+  const hL = handFrame(P, 13, 15, 17, 19, -1, tor[2]), hR = handFrame(P, 14, 16, 18, 20, 1, tor[2]);
+
+  let mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+  for (const q of P) for (let c = 0; c < 3; c++) { mn[c] = Math.min(mn[c], q[c]); mx[c] = Math.max(mx[c], q[c]); }
+  const floorY = Math.min(P[27][1], P[28][1], P[29][1], P[30][1], P[31][1], P[32][1]) - 0.035;
+  mn = [mn[0] - 0.3, floorY - 0.01, mn[2] - 0.35]; mx = [mx[0] + 0.3, mx[1] + 0.32, mx[2] + 0.35];
+
+  // câmera: modo automático alterna corpo inteiro <-> meio corpo <-> rosto devagar
+  let target;
+  if (camMode === 0) {
+    const s = (Math.sin(clock * 0.21) + 1) / 2, s2 = Math.max(0, Math.sin(clock * 0.09 - 1.2));
+    target = { h: 2.05 + (1.05 - 2.05) * ease(s) + (0.5 - 1.05) * ease(s2) * ease(s), y: -0.05 + 0.37 * ease(s) + 0.25 * ease(s2) * ease(s) };
+  } else target = CAMS[camMode];
+  const kc = clamp(1 - Math.exp(-dt * 2.5), 0, 1);
+  if (!isFinite(camH) || !isFinite(camY)) { camH = target.h; camY = target.y; }
+  camH += (target.h - camH) * kc; camY += (target.y - camY) * kc;
+  const aspect = W / H;
+  const fitH = Math.max(camH, (camH * 0.55) / aspect);
+  const dist = fitH / 2 / Math.tan(FOV / 2);
+  const look = [hipM[0] * 0.3, hipM[1] + camY, hipM[2]];
+  const yaw = -0.22 + Math.sin(clock * 0.15) * 0.08;
+  const camPos = [look[0] + Math.sin(yaw) * dist, look[1] + 0.05 * dist, look[2] + Math.cos(yaw) * dist];
+  const cf = norm(sub(look, camPos));
+  const cr = norm(cross(cf, [0, 1, 0])), cu = cross(cr, cf);
+  const camM = [cr, cu, mul(cf, -1)];
+
+  // olhar: a cabeça gira no pescoço em direção ao cursor (ângulo limitado, entra e sai suave)
+  const looking = mouse && performance.now() - mouseT < 4000 && ph.exposure > 0.01;
+  lookW += ((looking ? 1 : 0) - lookW) * clamp(1 - Math.exp(-dt * 2.5), 0, 1);
+  if (mouse && lookW > 0.002) {
+    const tf = Math.tan(FOV / 2), q = sub(headC, camPos), z = Math.max(0.1, dot3(q, cf));
+    const hx = dot3(q, cr) / (z * tf * aspect), hy = dot3(q, cu) / (z * tf);
+    const aim = norm(add(norm(sub(camPos, headC)), add(mul(cr, (mouse[0] - hx) * aspect * 0.6), mul(cu, (mouse[1] - hy) * 0.8))));
+    lookDir = lookDir ? norm(mix(lookDir, aim, clamp(1 - Math.exp(-dt * 7), 0, 1))) : aim;
+    const ax = cross(hf, lookDir), axl = Math.hypot(...ax);
+    if (axl > 1e-5) {
+      const k = mul(ax, 1 / axl);
+      // com as mãos no rosto (ajeitando os óculos) ele quase não vira, para a mão não atravessar a cabeça
+      const handNear = Math.min(Math.hypot(...sub(P[15], headC)), Math.hypot(...sub(P[16], headC)));
+      const free = 0.15 + 0.85 * ease(clamp((handNear - 0.16) / 0.18, 0, 1));
+      const ang = Math.min(Math.acos(clamp(dot3(hf, lookDir), -1, 1)), 1.0) * ease(lookW) * free;
+      const pivot = add(headC, add(mul(hu, -0.09), mul(hf, -0.02)));
+      head = head.map((v) => rotate(v, k, ang));
+      headC = add(pivot, rotate(sub(headC, pivot), k, ang));
+    }
+  }
+
+  const exposure = ph.exposure;
+  const floorGlow = 0.05 * exposure; // peixes nadam no escuro, sem chão
+
+  // ---- passe 1: cena em baixa resolução (1 célula = 1 ponto) ----
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0, 0, cellsX, cellsY);
+  gl.useProgram(scene.p);
+  const u = scene.u;
+  gl.uniform2f(u.uCells, cellsX, cellsY);
+  gl.uniform3fv(u.uJ, new Float32Array(P.flat()));
+  gl.uniform3fv(u.uHeadC, headC); gl.uniformMatrix3fv(u.uHeadM, false, flat3(head));
+  gl.uniform3fv(u.uTorC, torC); gl.uniformMatrix3fv(u.uTorM, false, flat3(tor));
+  gl.uniformMatrix3fv(u.uHandM, false, new Float32Array([...flat3(hL.m), ...flat3(hR.m)]));
+  gl.uniform3fv(u.uHandTip, new Float32Array([...hL.tip, ...hR.tip]));
+  gl.uniform3fv(u.uCamPos, camPos); gl.uniformMatrix3fv(u.uCamM, false, flat3(camM));
+  gl.uniform1f(u.uTanF, Math.tan(FOV / 2));
+  gl.uniform3fv(u.uBoxMin, mn); gl.uniform3fv(u.uBoxMax, mx);
+  gl.uniform1f(u.uFloorY, floorY); gl.uniform1f(u.uExposure, exposure);
+  gl.uniform1f(u.uFloorGlow, floorGlow);
+  gl.uniform3f(u.uLight, 0.86 * lightSide, 0.42, 0.24);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // ---- peixes (somados na mesma grade antes do dithering) ----
+  const mView = mouse ? [mouse[0] * aspect, mouse[1]] : [0, 0];
+  const mouseActive = !!mouse && performance.now() - mouseT < 3000;
+  if (!paused) stepFish(dt, ph, aspect, mView, mouseActive);
+  if (ph.alpha > 0.001) {
+    gl.useProgram(fishP.p);
+    const v = fishP.u;
+    fillRipples();
+    gl.uniform2f(v.uCells, cellsX, cellsY); gl.uniform1f(v.uAspect, cellsX / cellsY);
+    gl.uniform1f(v.uTime, clock); gl.uniform1f(v.uFishA, ph.alpha);
+    gl.uniform2fv(v.uSp, spBuf); gl.uniform1fv(v.uLen, lenBuf);
+    gl.uniform4fv(v.uFin, finBuf); gl.uniform2fv(v.uEye, eyeBuf);
+    gl.uniform3fv(v.uBound, boundBuf); gl.uniform4fv(v.uRip, ripBuf);
+    // quem passa por cima troca a cada meia volta, como no yin-yang
+    gl.uniform1i(v.uTop, Math.floor(orbitA / Math.PI) % 2);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.BLEND);
+  }
+  updateLyrics(loopM, ph.alpha * (1 - ease(clamp(ph.collapse * 2.5, 0, 1))));
+  lyrEl.style.color = `rgb(${INKS[inkI].map((c) => Math.round(c * 255)).join(',')})`;
+  volEl.style.color = lyrEl.style.color;
+
+  // ---- passe 2: dithering na tela ----
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(dither.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(dither.u.uTex, 0);
+  gl.uniform2f(dither.u.uCells, cellsX, cellsY);
+  gl.uniform1f(dither.u.uDot, dotPx);
+  gl.uniform1f(dither.u.uGap, dotPx >= 3 ? 1 / dotPx : 0);
+  gl.uniform3fv(dither.u.uInk, INKS[inkI]);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.uniform1i(dither.u.uAtlas, 1);
+  const ms = modeState(clock);
+  gl.uniform1i(dither.u.uModeA, ms.a); gl.uniform1i(dither.u.uModeB, ms.b); gl.uniform1f(dither.u.uMix, ms.mix);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // fps + resolução adaptativa (aumenta o ponto se a placa de vídeo não der conta)
+  fpsAcc += dt; fpsN++;
+  const fpsEl = document.getElementById('fps');
+  if (fpsEl.style.display === 'block') fpsEl.textContent = fpsEl.textContent.replace(/música [0-9:.]+/, 'música ' + songClock());
+  if (fpsAcc > 1) {
+    const fps = fpsN / fpsAcc;
+    document.getElementById('fps').textContent = `${Math.round(fps)} fps · ${cellsX}×${cellsY} pontos · câmera: ${CAMS[camMode].name} · estilo: ${modeSel < 0 ? 'auto' : MODES[modeSel]} · música ${songClock()}`;
+    if (!manualDot && fps < 24 && dotPx < 10) { dotPx += 1; layout(); }
+    fpsAcc = 0; fpsN = 0;
+  }
+  requestAnimationFrame(frame);
+}
+
+addEventListener('resize', layout);
+
+// ---- controle de volume ----
+const volEl = document.getElementById('vol'), volBar = document.getElementById('volBar');
+const volPct = document.getElementById('volPct'), volMute = document.getElementById('volMute');
+for (let i = 0; i < VOL_STEPS; i++) {
+  const sgm = document.createElement('span'); sgm.className = 'seg'; sgm.dataset.i = i; volBar.appendChild(sgm);
+}
+function applyGain() {
+  // curva quadrática: os degraus soam mais uniformes ao ouvido
+  if (gainN && actx) gainN.gain.setTargetAtTime(muted ? 0 : volume * volume, actx.currentTime, 0.04);
+  const lvl = Math.round(volume * VOL_STEPS);
+  volBar.querySelectorAll('.seg').forEach((sg, i) => sg.classList.toggle('on', i < lvl));
+  volPct.textContent = muted ? 'mudo' : Math.round(volume * 100) + '%';
+  volBar.setAttribute('aria-valuenow', Math.round(volume * 100));
+  volBar.setAttribute('aria-valuetext', muted ? 'mudo' : Math.round(volume * 100) + '%');
+  volEl.classList.toggle('muted', muted);
+  volMute.setAttribute('aria-label', muted ? 'Ligar música' : 'Silenciar música');
+  volMute.querySelector('.x').style.display = muted ? '' : 'none';
+  volMute.querySelector('.w1').style.display = muted || volume === 0 ? 'none' : '';
+  volMute.querySelector('.w2').style.display = muted || volume < 0.5 ? 'none' : '';
+  localStorage.setItem('dither.vol', volume); localStorage.setItem('dither.muted', muted ? '1' : '0');
+  // acende o controle por um instante quando muda pelo teclado
+  volEl.classList.add('awake'); clearTimeout(applyGain.t); applyGain.t = setTimeout(() => volEl.classList.remove('awake'), 1400);
+}
+function setVolume(v) { volume = Math.round(clamp(v, 0, 1) * VOL_STEPS) / VOL_STEPS; if (volume > 0) muted = false; unlockAudio(); applyGain(); }
+function toggleMute() { muted = !muted; if (!muted && volume === 0) volume = 0.5; unlockAudio(); applyGain(); }
+document.getElementById('volUp').addEventListener('click', () => setVolume(volume + 1 / VOL_STEPS));
+document.getElementById('volDown').addEventListener('click', () => setVolume(volume - 1 / VOL_STEPS));
+volMute.addEventListener('click', toggleMute);
+// clicar/arrastar na barra escolhe o nível
+function barPick(e) {
+  const r = volBar.getBoundingClientRect();
+  setVolume(Math.ceil(clamp((e.clientX - r.left) / r.width, 0, 1) * VOL_STEPS) / VOL_STEPS);
+}
+volBar.addEventListener('pointerdown', (e) => { volBar.setPointerCapture(e.pointerId); barPick(e); });
+volBar.addEventListener('pointermove', (e) => { if (volBar.hasPointerCapture(e.pointerId)) barPick(e); });
+volBar.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowRight') { setVolume(volume + 1 / VOL_STEPS); e.preventDefault(); e.stopPropagation(); }
+  else if (e.key === 'ArrowLeft') { setVolume(volume - 1 / VOL_STEPS); e.preventDefault(); e.stopPropagation(); }
+});
+volBar.addEventListener('wheel', (e) => { setVolume(volume + (e.deltaY < 0 ? 1 : -1) / VOL_STEPS); e.preventDefault(); }, { passive: false });
+applyGain(); volEl.classList.remove('awake');
+addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (e.target.closest && e.target.closest('#vol') && (k === 'enter' || k === ' ')) return;
+  if (k === '+' || k === '=') { dotPx = Math.max(2, dotPx - 1); manualDot = true; layout(); }
+  else if (k === '-' || k === '_') { dotPx = Math.min(12, dotPx + 1); manualDot = true; layout(); }
+  else if (k === 'c') camMode = (camMode + 1) % CAMS.length;
+  else if (k === 't') inkI = (inkI + 1) % INKS.length;
+  else if (k === 'm') modeSel = modeSel >= 2 ? -1 : modeSel + 1;
+  else if (k === 'l') lightSide *= -1;
+  else if (k === 'd') { const el = document.getElementById('fps'); el.style.display = el.style.display === 'block' ? 'none' : 'block'; }
+  else if (k === ' ') { paused = !paused; e.preventDefault(); }
+  else if (k === 'enter') toggleScene();
+  else if (k === 's') toggleMute();
+  else if (k === 'arrowup') { setVolume(volume + 1 / VOL_STEPS); e.preventDefault(); }
+  else if (k === 'arrowdown') { setVolume(volume - 1 / VOL_STEPS); e.preventDefault(); }
+  else if (k === 'f') { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); }
+});
+setTimeout(() => { document.getElementById('hint').style.opacity = 0; }, 5000);
+layout();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
